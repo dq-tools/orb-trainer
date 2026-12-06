@@ -88,8 +88,10 @@ def _apply_env():
             setattr({"ES": ES, "KF": KF, "FL": FL, "VN": VN, "KS": KS}[mod], name, eval(v))   # KS.＝kaji_sim（HISSATSU_DMG_K 等。2026-12-03）
         else:
             globals()[k] = eval(v)
+            _ENV_KEYS.add(k)
 
 
+_ENV_KEYS = set()     # VALUE_SET で上書きした、このモジュールの定数名（商材ごとの設定 ITEM_SET より優先する＝実験の値が消されない）
 _apply_env()
 
 
@@ -758,24 +760,172 @@ def opening_script_move(sim: Sim):
     return None
 
 
-def next_move(sim: Sim, net=None, samples: int | None = None):
-    samples = SAMPLES if samples is None else samples
-    net = net or _NET
-    if OPENING_SCRIPT:
-        mv = opening_script_move(sim)
-        if mv is not None:
-            return (mv[0], _canon_targets(sim, mv[0], mv[1]))
-    mv = hidane_script_move(sim) or jueki_script_move(sim) or orb_script_move(sim)
-    if mv is not None:
-        return mv
-    if USE_SOLVER and ES.applicable(sim):
-        mv, _, _ = ES.solve(sim)
-        if mv != "toobig":
-            return mv
-    moves = KF.legal_moves(sim)
-    if not moves:
+# ---- 6 マス（面が 2 つで真ん中の段を共有する 3×2）の必殺の型（作者 2026-12-06）
+# 「必殺は、まず上下 4 隅のどこかで本会心を取り、それから逆の 4 か所に 4連か超4連。真ん中にまちがって（本会心が）入るような打ち方はしない」
+# 真ん中（C・D）が本会心になると、どちらの面にも本会心済みのマスが入り、必殺の面打ちで取れる本会心が 3 つ以下になる
+HISSATSU_PLAN = 0            # 0=なし／1=必殺チャージ中は真ん中のマスへのねらい系（上下ねらいを含む）を候補から外す／2=さらに真ん中が本会心になる確率が HISSATSU_MID_PIN_P 以上の手も外す
+HISSATSU_PLAN_ANY = False    # True: チャージ前（まだ必殺を使っていない間）にも同じ制限をかける
+HISSATSU_MID_PIN_P = 0.10
+HISSATSU_HOLD = False        # チャージ中、隅の本会心がまだ無い間は必殺を押さない（温度・集中が下の値を切ったら解除）
+HISSATSU_HOLD_MIN_TEMP = 800
+HISSATSU_HOLD_MIN_FOCUS = 80
+
+
+def mid_cells(sim: Sim):
+    """面が 2 つで 2 マスを共有する 6 マスの盤面なら、共有するマス（真ん中の段）の集合。違えば None"""
+    if len(sim.cells) != 6 or len(sim.quads) != 2:
         return None
+    mid = set(sim.quads[0]) & set(sim.quads[1])
+    return mid if len(mid) == 2 else None
+
+
+def hissatsu_plan_filter(sim: Sim, moves):
+    """必殺の型に合わない手を候補から外す（外した結果、打つ手が無くなる時は元のまま）"""
+    if not HISSATSU_PLAN and not HISSATSU_HOLD:
+        return moves
+    if sim.hissatsu_armed:
+        return moves
+    charged = sim.hissatsu_charged and not sim.hissatsu_used
+    if not (charged or (HISSATSU_PLAN_ANY and not sim.hissatsu_used)):
+        return moves
+    mid = mid_cells(sim)
+    if mid is None or any(sim.cells[n].pinned for n in mid):
+        return moves                      # 真ん中がもう本会心なら型は崩れている → 制限しない
+    out = []
+    corner_pin = any(c.pinned for n, c in sim.cells.items() if n not in mid)
+    for mv in moves:
+        sk = mv[0]
+        if sk == "必殺":
+            if HISSATSU_HOLD and charged and not corner_pin and sim.temp > HISSATSU_HOLD_MIN_TEMP and sim.focus > HISSATSU_HOLD_MIN_FOCUS:
+                continue
+            out.append(mv); continue
+        spec = KS.SKILLS.get(sk)
+        tg = [n for n in (mv[1] if len(mv) > 1 else ()) if n in mid]
+        if spec is None or not tg or not HISSATSU_PLAN:
+            out.append(mv); continue
+        aim = spec["crit"] > 1
+        if aim:
+            continue
+        if HISSATSU_PLAN >= 2:
+            p = max(sum(pr for _, pinned, pr in cell_branches(sim, n, spec["mult"], aim) if pinned) for n in tg)
+            if p >= HISSATSU_MID_PIN_P:
+                continue
+        out.append(mv)
+    return out if any(m[0] in KS.SKILLS and KS.SKILLS[m[0]]["targets"] != "none" for m in out) or not any(m[0] in KS.SKILLS and KS.SKILLS[m[0]]["targets"] != "none" for m in moves) else moves
+
+
+# ---- 上下ねらい打ちの前の寄せ（作者 2026-12-06「片方が偽会心 30% 以上でも上下ねらいをする。たたくか てかげん打ち を入れてからの方が良くない？」）
+AIM_PAIR_MAX_FAKE = None     # 数値（例 0.3）: 上下ねらい打ちの片方が「会心しても理想に届かない（偽会心）」確率がこれ以上で、そのマスに たたく／てかげん打ち が打てるなら、上下ねらい打ちを候補から外す
+AIM_PAIR_PREP = ("たたく", "てかげん打ち")
+
+
+def crit_fake_prob(sim: Sim, n: str, mult_key: str) -> float:
+    """このマスにこの倍率で会心した時、理想に届かず止まらない（偽会心になる）確率。理想値は範囲で一様"""
+    c = sim.cells[n]
+    if c.pinned or c.v >= c.hi:
+        return 0.0
+    z = KS.turn_multiplier(sim.trait, sim.temp) * (2.0 if n == sim.lit_cell else 1.0)
+    w = c.hi - c.lo + 1
+    p = 0.0
+    for d in KS.dmg_candidates(sim.temp, mult_key):
+        top = c.v + 2 * math.ceil(d * z)
+        if top < c.hi:
+            p += max(0, c.hi - max(c.lo - 1, top)) / w / 7
+    return p
+
+
+def aim_pair_filter(sim: Sim, moves):
+    if AIM_PAIR_MAX_FAKE is None or sim.hissatsu_armed:
+        return moves
+    have = set((m[0], tuple(m[1])) for m in moves)
+    out = []
+    for mv in moves:
+        if mv[0] == "上下ねらい打ち" and len(mv[1]) == 2:
+            mk = KS.SKILLS[mv[0]]["mult"]
+            far = [n for n in mv[1] if crit_fake_prob(sim, n, mk) >= AIM_PAIR_MAX_FAKE]
+            if far and any((sk, (n,)) in have for n in far for sk in AIM_PAIR_PREP):
+                continue
+        out.append(mv)
+    return out
+
+
+# ---- 商材ごとの専用設定（作者 2026-12-06「超素材３種については専用のロジックにしてください」）
+ITEM_SET = {}          # 商材名 → {このモジュールの定数名: 値}。その商材の手を選ぶ間だけ上書きする。超素材 3 種の中身は super_policy.PROFILE
+_ITEM_SET_LOADED = False
+_ITEM_LOCK = __import__("threading").RLock()
+
+
+def item_overrides(sim: Sim):
+    """この盤面の商材に専用設定があれば {定数名: 値}（VALUE_SET で指定した定数は除く）。無ければ None"""
+    global _ITEM_SET_LOADED
+    if not _ITEM_SET_LOADED:
+        _ITEM_SET_LOADED = True
+        try:
+            import super_policy  # noqa: F401  （ITEM_SET に超素材 3 種の設定を入れる）
+        except Exception:
+            pass
+    for item, d in ITEM_SET.items():
+        if d and _is_item(sim, item):
+            d = {k: v for k, v in d.items() if k not in _ENV_KEYS}
+            return d or None
+    return None
+
+
+def recommend(sim: Sim, net=None, samples: int | None = None, depth: int | None = None, script: bool = True, move_filter=None):
+    """次の一手と見込み。戻り値 (手 or None, 見込み, 種別)。種別は "台本"・"厳密"・"学習型"。
+    ベンチ（next_move）とアプリの共通の経路（2026-12-06。それまでアプリは同じ処理の写しを持っていた）。
+    depth: 何手読むか（None で DEPTH）／script: 手書きの台本を使うか／move_filter: 候補手を絞る関数（アプリの安全重視）"""
+    ov = item_overrides(sim)
+    if not ov:
+        return _recommend(sim, net, samples, depth, script, move_filter)
+    with _ITEM_LOCK:
+        g = globals()
+        saved = {k: g[k] for k in ov}
+        g.update(ov)
+        try:
+            return _recommend(sim, net, samples, depth, script, move_filter)
+        finally:
+            g.update(saved)
+
+
+# 厳密解（endgame_solver）の手は単体と 2 マスの技だけで、4連打ち・超4連打ち が無い。必殺の装填中に厳密解へ入ると面打ちを選べず、
+# 4 マス残りなら全部の手が見込み 0 になって並びの先頭（熱風おろし）を返していた（本人の棋譜 own_20261101 第 3 局 25 手目: 装填・集中 19 で 熱風おろし D）。
+# 0=今まで（必殺があっても厳密解）／1=装填中だけ学習型に任せる／2=チャージ済み（まだ押していない）の間も学習型に任せる
+# 適用域で必殺を持たせた局面の打ち比べ 0／1／2: あまつゆ 85.2／88.8／93.1・樹液 86.0／90.1／92.9・オーブ 85.4／86.7／89.4・ツメ 65.1／73.5／76.7。
+# 普通の 1000 局 × 8 商材（jobq 20261206-120028）は ±0.2 の内（自己対局では 400 局に 1 局しか出ない）＝ 2 を既定に（2026-12-06）
+SOLVER_HISSATSU = 2
+
+
+def _solver_skip_hissatsu(sim: Sim) -> bool:
+    if not SOLVER_HISSATSU:
+        return False
+    if sim.hissatsu_armed:
+        return True
+    return SOLVER_HISSATSU >= 2 and sim.hissatsu_charged and not sim.hissatsu_used
+
+
+def _recommend(sim: Sim, net, samples, depth, script, move_filter):
+    samples = SAMPLES if samples is None else samples
+    depth = DEPTH if depth is None else depth
+    net = net or _NET
     stop_v = KF.p_great_now(sim)
+    if script:
+        if OPENING_SCRIPT:
+            mv = opening_script_move(sim)
+            if mv is not None:
+                return (mv[0], _canon_targets(sim, mv[0], mv[1])), stop_v, "台本"
+        mv = hidane_script_move(sim) or jueki_script_move(sim) or orb_script_move(sim)
+        if mv is not None:
+            return mv, stop_v, "台本"
+    if USE_SOLVER and ES.applicable(sim) and not _solver_skip_hissatsu(sim):
+        mv, v, _ = ES.solve(sim)
+        if mv != "toobig":
+            return mv, (max(0.0, min(1.0, float(v))) if v is not None else stop_v), "厳密"
+    moves = aim_pair_filter(sim, hissatsu_plan_filter(sim, KF.legal_moves(sim)))
+    if move_filter is not None and moves:
+        moves = move_filter(sim, moves) or moves
+    if not moves:
+        return None, stop_v, "学習型"
     if POLICY is not None and POLICY_TOPK > 0 and len(moves) > POLICY_TOPK:
         # 方策（policy_net）の上位 K 手だけ評価値で比べる（2026-11-01、裁縫で +2〜4）。まとめ手は最初の 1 手で採点
         X, g = KF.featurize(sim); Xp, m = KF.pad(X)
@@ -783,16 +933,20 @@ def next_move(sim: Sim, net=None, samples: int | None = None):
         keep = sorted(np.argsort(-sc)[:POLICY_TOPK])
         moves = [moves[i] for i in keep]
     vals = value_of_moves(sim, net, moves, samples)
-    if DEPTH >= 2 and len(moves) > 1:
+    if depth >= 2 and len(moves) > 1:
         top = [int(i) for i in np.argsort(-vals)[:TOPK]]
-        v2 = value_deep(sim, net, [moves[i] for i in top], samples, DEPTH)
+        v2 = value_deep(sim, net, [moves[i] for i in top], samples, depth)
         vals = np.full(len(moves), -1.0)
         for i, v in zip(top, v2):
             vals[i] = v
     bi = int(np.argmax(vals))
     if vals[bi] <= stop_v:
-        return None
-    return first_step(moves[bi])
+        return None, stop_v, "学習型"
+    return first_step(moves[bi]), float(vals[bi]), "学習型"
+
+
+def next_move(sim: Sim, net=None, samples: int | None = None):
+    return recommend(sim, net, samples)[0]
 
 
 def play(item: str, seed: int, net=None, samples: int | None = None) -> Sim:

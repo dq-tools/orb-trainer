@@ -117,7 +117,7 @@ class Solver:
             if self.lo[i] <= v <= self.hi[i]:
                 e = min(e, 4)
             else:
-                e += 3
+                e = max(e + 3, 9) if OUT_ERR9 else e + 3
             d[e] = d.get(e, 0.0) + 1.0 / len(ks)
         return d
 
@@ -272,7 +272,16 @@ class Solver:
                 # 再生で戻せる見込みのある手: 非会心の最大の目で上限を REGEN_OVER_MAX まで超えてよい（範囲内のマスでも可。
                 # 会心なら理想値で止まり、外れて飛び出しても 200 の倍数の再生で戻る＝配信者Aの「再生の直前のねらい」）
                 return v + dmax <= self.hi[i] + REGEN_OVER_MAX
-            return v + dmax <= self.hi[i] and v < self.center[i] + 2
+            if v + dmax <= self.hi[i] and v < self.center[i] + 2:
+                return True
+            if RISKY_BELOW and v < self.lo[i]:
+                # 範囲に届いていないマス（このまま終われば大成功なし）: 最小の目なら範囲に入る手は、最大の目ではみ出しうる手でも候補にする
+                f = z * (2.0 if i == lit else 1.0)
+                if v + math.ceil(dmg_candidates(temp, mk)[0] * f) <= self.hi[i]:
+                    if RISKY_BELOW >= 2:
+                        return True
+                    return v + math.ceil(dmg_candidates(temp, "x0.5")[-1] * f) > self.hi[i]    # 1: いちばん小さい てかげん打ち でも最大の目がはみ出す時だけ
+            return False
 
         for sk in SINGLE:
             cost = cost_of(sk, self.trait, temp)
@@ -432,6 +441,10 @@ def solve_capped(sim: Sim, max_nodes: int):
         MAX_NODES = old
 
 
+RISKY_BELOW = 1         # 範囲に届いていないマスへの「はみ出しうる手」を候補にするか。0=しない（旧来。安全な手が無いと しあげる＝大成功なしを選ぶ）／1=てかげん打ち でもはみ出しうる時だけ／2=最小の目で範囲に入る手は全部。
+                        # 1000 局 × 8 商材（jobq 20261206-093014）: 1 は平均 +0.04（−0.2〜+0.2）・2 は −0.06（−0.7〜+0.4 と振れが大きい）。ベンチは動かないが、打てば入る局面で しあげる を返す穴がふさがるので 1 を既定に（2026-12-06）
+OUT_ERR9 = True         # 範囲の外のマスは誤差 9 以上扱い（kaji_sim.Cell.error・kaji_feat.cell_error_dist と同じ規則）。2026-12-06 まで厳密解だけ旧式の e+3 のままで、
+                        # 範囲に 1〜4 届かない（はみ出した）マスを「まだ大成功の目がある」と数え、打てば入る局面で しあげる を返していた（本人の棋譜 own_20261101 第 1 局 24 手目: F244/245-251・集中 11 で しあげる）
 _LAST = [None, None]    # (signature, Solver): 同じ局の続きの手で memo を使い回す（REUSE_MEMO）
 REUSE_MEMO = True
 
